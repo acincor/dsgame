@@ -1,0 +1,513 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no, maximum-scale=1.0, touch-action: manipulation">
+<title>深海弹幕躲避 · 生存挑战</title>
+<style>
+  * {
+    margin: 0;
+    padding: 0;
+    box-sizing: border-box;
+  }
+  body {
+    background: #020916;
+    width: 100vw;
+    height: 100vh;
+    overflow: hidden;
+    touch-action: none;  /* 阻止默认手势 */
+    font-family: 'Courier New', monospace;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  canvas {
+    position: absolute;
+    top: 0;
+    left: 0;
+    width: 100%;
+    height: 100%;
+  }
+  .ui-hint {
+    position: absolute;
+    bottom: 30px;
+    width: 100%;
+    text-align: center;
+    color: rgba(150,200,255,0.7);
+    font-size: 14px;
+    letter-spacing: 3px;
+    pointer-events: none;
+    z-index: 5;
+    transition: opacity 0.3s;
+  }
+</style>
+</head>
+<body>
+<canvas id="gameCanvas"></canvas>
+<div class="ui-hint" id="hint">✦ 按住鲸鱼拖动 ✦ 躲避红色Bug ✦</div>
+
+<script>
+(function() {
+  const canvas = document.getElementById('gameCanvas');
+  const ctx = canvas.getContext('2d');
+  const hintEl = document.getElementById('hint');
+
+  let W, H;
+  let gameState = 'playing'; // playing | over
+  let score = 0;
+  let lives = 5;
+  let survivalTime = 0;       // 帧计数，每秒60帧约等于1秒
+  let frame = 0;
+
+  // 鲸鱼对象
+  const whale = {
+    x: 0, y: 0,
+    radius: 35,            // 碰撞半径
+    targetX: 0, targetY: 0,
+    isDragging: false,
+    dragOffsetX: 0, dragOffsetY: 0,
+    floatAngle: 0,
+    colorHue: 210
+  };
+
+  // 弹幕数组
+  let bullets = [];
+  // 代码雨数组（回血道具）
+  let raindrops = [];
+
+  // 全局粒子（击中和回血特效）
+  let particles = [];
+
+  // 难度递增
+  let spawnRate = 0.02;    // 每帧生成概率
+  let bulletSpeedBase = 1.8;
+
+  // ---------- 初始化 ----------
+  function resize() {
+    W = canvas.width = window.innerWidth;
+    H = canvas.height = window.innerHeight;
+    // 初始位置放在屏幕中央
+    if (whale.x === 0 && whale.y === 0) {
+      whale.x = W/2;
+      whale.y = H/2;
+      whale.targetX = whale.x;
+      whale.targetY = whale.y;
+    }
+    // 边界限制
+    whale.x = Math.min(Math.max(whale.x, whale.radius), W - whale.radius);
+    whale.y = Math.min(Math.max(whale.y, whale.radius), H - whale.radius);
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  // ---------- 输入处理（鼠标+触摸统一为拖拽） ----------
+  function getEventPos(e) {
+    if (e.touches) {
+      return { x: e.touches[0].clientX, y: e.touches[0].clientY };
+    }
+    return { x: e.clientX, y: e.clientY };
+  }
+
+  function onDragStart(e) {
+    if (gameState !== 'playing') return;
+    e.preventDefault();
+    const pos = getEventPos(e);
+    const dx = pos.x - whale.x;
+    const dy = pos.y - whale.y;
+    const dist = Math.sqrt(dx*dx + dy*dy);
+    if (dist < whale.radius + 20) {  // 宽松的点击范围
+      whale.isDragging = true;
+      whale.dragOffsetX = whale.x - pos.x;
+      whale.dragOffsetY = whale.y - pos.y;
+      hintEl.style.opacity = '0';
+    }
+  }
+
+  function onDragMove(e) {
+    if (!whale.isDragging || gameState !== 'playing') return;
+    e.preventDefault();
+    const pos = getEventPos(e);
+    whale.targetX = pos.x + whale.dragOffsetX;
+    whale.targetY = pos.y + whale.dragOffsetY;
+  }
+
+  function onDragEnd(e) {
+    whale.isDragging = false;
+  }
+
+  // 鼠标事件
+  canvas.addEventListener('mousedown', onDragStart);
+  window.addEventListener('mousemove', onDragMove);
+  window.addEventListener('mouseup', onDragEnd);
+
+  // 触摸事件
+  canvas.addEventListener('touchstart', onDragStart, {passive: false});
+  window.addEventListener('touchmove', onDragMove, {passive: false});
+  window.addEventListener('touchend', onDragEnd);
+  window.addEventListener('touchcancel', onDragEnd);
+
+  // 防止页面拖动
+  canvas.addEventListener('dragstart', e => e.preventDefault());
+
+  // ---------- 游戏对象生成 ----------
+  function spawnBullet() {
+    // 从屏幕外边缘随机生成，朝向鲸鱼当前位置
+    const side = Math.floor(Math.random() * 4); // 0:上,1:右,2:下,3:左
+    let x, y;
+    const padding = 40;
+    if (side === 0) { // 上
+      x = Math.random() * W;
+      y = -padding;
+    } else if (side === 1) { // 右
+      x = W + padding;
+      y = Math.random() * H;
+    } else if (side === 2) { // 下
+      x = Math.random() * W;
+      y = H + padding;
+    } else { // 左
+      x = -padding;
+      y = Math.random() * H;
+    }
+
+    // 计算方向指向鲸鱼（带一点随机偏移）
+    const angle = Math.atan2(whale.y - y, whale.x - x);
+    const randomOffset = (Math.random() - 0.5) * 0.8;
+    const finalAngle = angle + randomOffset;
+    const speed = bulletSpeedBase + Math.random() * 1.5 + (survivalTime / 600) * 0.3; // 随时间加速
+
+    // 20% 概率生成金色加分弹幕
+    const isGolden = Math.random() < 0.2;
+
+    bullets.push({
+      x, y,
+      vx: Math.cos(finalAngle) * speed,
+      vy: Math.sin(finalAngle) * speed,
+      radius: isGolden ? 8 : 7,
+      isGolden,
+      color: isGolden ? '#FFD966' : '#E15554',
+      glowColor: isGolden ? 'rgba(255,220,100,0.8)' : 'rgba(255,80,80,0.7)'
+    });
+  }
+
+  function spawnRaindrop() {
+    // 代码雨从上方掉落，随机水平位置
+    const x = Math.random() * W;
+    const y = -20;
+    const chars = ['0','1','{','}','&','*','深','度','求','索','❤️'];
+    raindrops.push({
+      x, y,
+      vy: 2.5 + Math.random() * 2,
+      char: chars[Math.floor(Math.random() * chars.length)],
+      radius: 12,
+      life: 600 // 大约10秒后消失
+    });
+  }
+
+  function spawnParticles(x, y, color, count) {
+    for (let i = 0; i < count; i++) {
+      const angle = Math.random() * Math.PI * 2;
+      const speed = 2 + Math.random() * 4;
+      particles.push({
+        x, y,
+        vx: Math.cos(angle) * speed,
+        vy: Math.sin(angle) * speed,
+        life: 30 + Math.random() * 20,
+        maxLife: 50,
+        color,
+        radius: 2 + Math.random() * 3
+      });
+    }
+  }
+
+  // ---------- 碰撞检测 ----------
+  function checkCollisions() {
+    // 弹幕碰撞
+    for (let i = bullets.length - 1; i >= 0; i--) {
+      const b = bullets[i];
+      const dx = whale.x - b.x;
+      const dy = whale.y - b.y;
+      const dist = Math.sqrt(dx*dx + dy*dy);
+      if (dist < whale.radius + b.radius) {
+        // 碰撞了
+        if (b.isGolden) {
+          score += 5;
+          spawnParticles(b.x, b.y, '#FFD966', 8);
+        } else {
+          lives--;
+          spawnParticles(b.x, b.y, '#E15554', 15);
+          // 屏幕震动效果（通过短暂偏移，简单处理）
+          if (navigator.vibrate) navigator.vibrate(50);
+        }
+        bullets.splice(i, 1);
+
+        if (lives <= 0) {
+          gameState = 'over';
+          hintEl.textContent = '游戏结束 · 点击画面重新开始';
+          hintEl.style.opacity = '1';
+        }
+      }
+    }
+
+    // 代码雨回血
+    for (let i = raindrops.length - 1; i >= 0; i--) {
+      const r = raindrops[i];
+      const dx = whale.x - r.x;
+      const dy = whale.y - r.y;
+      const dist = Math.sqrt(dx*dx + dy*dy);
+      if (dist < whale.radius + r.radius) {
+        if (lives < 5) {
+          lives++;
+          spawnParticles(r.x, r.y, '#6BBAEC', 12);
+        }
+        raindrops.splice(i, 1);
+      }
+    }
+  }
+
+  // ---------- 更新 ----------
+  function update() {
+    if (gameState !== 'playing') return;
+
+    // 鲸鱼平滑跟随目标位置
+    const lerpFactor = 0.12;
+    whale.x += (whale.targetX - whale.x) * lerpFactor;
+    whale.y += (whale.targetY - whale.y) * lerpFactor;
+    // 边界限制
+    whale.x = Math.min(Math.max(whale.x, whale.radius), W - whale.radius);
+    whale.y = Math.min(Math.max(whale.y, whale.radius), H - whale.radius);
+    whale.floatAngle = Math.sin(frame * 0.03) * 0.1;
+
+    // 弹幕更新
+    for (let i = bullets.length - 1; i >= 0; i--) {
+      const b = bullets[i];
+      b.x += b.vx;
+      b.y += b.vy;
+      // 超出屏幕太多移除
+      if (b.x < -100 || b.x > W + 100 || b.y < -100 || b.y > H + 100) {
+        bullets.splice(i, 1);
+      }
+    }
+
+    // 代码雨更新
+    for (let i = raindrops.length - 1; i >= 0; i--) {
+      const r = raindrops[i];
+      r.y += r.vy;
+      r.life--;
+      if (r.y > H + 50 || r.life <= 0) {
+        raindrops.splice(i, 1);
+      }
+    }
+
+    // 粒子更新
+    for (let i = particles.length - 1; i >= 0; i--) {
+      const p = particles[i];
+      p.x += p.vx;
+      p.y += p.vy;
+      p.life--;
+      if (p.life <= 0) particles.splice(i, 1);
+    }
+
+    // 生成弹幕（随时间密度增加）
+    const adjustedRate = spawnRate * (1 + survivalTime / 1800); // 30秒后翻倍
+    if (Math.random() < adjustedRate) {
+      spawnBullet();
+    }
+
+    // 每10秒（600帧）下一阵代码雨
+    if (frame % 600 === 0 && frame > 0) {
+      for (let i = 0; i < 5; i++) spawnRaindrop();
+    }
+
+    // 偶尔单独掉落一个回血道具
+    if (Math.random() < 0.008) spawnRaindrop();
+
+    frame++;
+    survivalTime = Math.floor(frame / 60);
+  }
+
+  // ---------- 绘制 ----------
+  function drawBackground() {
+    const grad = ctx.createRadialGradient(W/2, H/2, 100, W/2, H/2, Math.max(W,H)*0.8);
+    grad.addColorStop(0, '#0a1a3a');
+    grad.addColorStop(0.7, '#030818');
+    grad.addColorStop(1, '#01040c');
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, W, H);
+  }
+
+  function drawWhale() {
+    ctx.save();
+    ctx.translate(whale.x, whale.y);
+    ctx.rotate(whale.floatAngle);
+
+    // 身体光晕
+    ctx.shadowColor = 'rgba(80, 160, 255, 0.5)';
+    ctx.shadowBlur = 20;
+
+    // 主体
+    const bodyGrad = ctx.createLinearGradient(-30, -20, 30, 20);
+    bodyGrad.addColorStop(0, '#2a5ea8');
+    bodyGrad.addColorStop(1, '#14366b');
+    ctx.fillStyle = bodyGrad;
+    ctx.beginPath();
+    ctx.arc(20, 0, 32, -Math.PI*0.5, Math.PI*0.5);
+    ctx.arc(-20, 0, 26, Math.PI*0.15, Math.PI*1.85);
+    ctx.closePath();
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(130,200,255,0.6)';
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+
+    // 眼睛
+    ctx.fillStyle = 'white';
+    ctx.shadowBlur = 8;
+    ctx.beginPath();
+    ctx.arc(38, -6, 3.5, 0, Math.PI*2);
+    ctx.fill();
+    ctx.beginPath();
+    ctx.arc(38, 6, 3.5, 0, Math.PI*2);
+    ctx.fill();
+    ctx.shadowBlur = 0;
+
+    // 头顶光珠（生命指示器）
+    const glowY = -45;
+    const glowRadius = 10 + Math.sin(frame*0.08)*2;
+    const alpha = lives / 5;
+    const glowGrad = ctx.createRadialGradient(0, glowY, 0, 0, glowY, glowRadius*2);
+    glowGrad.addColorStop(0, `rgba(180,220,255,${alpha})`);
+    glowGrad.addColorStop(0.5, `rgba(80,160,255,${alpha*0.8})`);
+    glowGrad.addColorStop(1, 'rgba(30,60,180,0)');
+    ctx.fillStyle = glowGrad;
+    ctx.beginPath();
+    ctx.arc(0, glowY, glowRadius*2, 0, Math.PI*2);
+    ctx.fill();
+    ctx.fillStyle = '#c8e8ff';
+    ctx.shadowColor = `rgba(150,210,255,${alpha})`;
+    ctx.shadowBlur = 15;
+    ctx.beginPath();
+    ctx.arc(0, glowY, glowRadius*0.6, 0, Math.PI*2);
+    ctx.fill();
+    ctx.shadowBlur = 0;
+
+    ctx.restore();
+  }
+
+  function drawBullets() {
+    for (let b of bullets) {
+      ctx.save();
+      ctx.translate(b.x, b.y);
+      ctx.shadowColor = b.glowColor;
+      ctx.shadowBlur = 10;
+      ctx.fillStyle = b.color;
+      ctx.beginPath();
+      // 六边形弹幕
+      for (let i = 0; i < 6; i++) {
+        const angle = (i * Math.PI*2/6) + frame*0.05;
+        const x = Math.cos(angle) * b.radius;
+        const y = Math.sin(angle) * b.radius;
+        if (i === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      }
+      ctx.closePath();
+      ctx.fill();
+      ctx.restore();
+    }
+  }
+
+  function drawRaindrops() {
+    for (let r of raindrops) {
+      const alpha = Math.min(1, r.life / 60);
+      ctx.fillStyle = `rgba(100,180,255,${alpha})`;
+      ctx.font = 'bold 16px "Courier New", monospace';
+      ctx.shadowColor = `rgba(100,180,255,${alpha*0.8})`;
+      ctx.shadowBlur = 8;
+      ctx.fillText(r.char, r.x - 8, r.y);
+      ctx.shadowBlur = 0;
+    }
+  }
+
+  function drawParticles() {
+    for (let p of particles) {
+      const alpha = p.life / p.maxLife;
+      ctx.fillStyle = p.color.replace(')', `,${alpha})`).replace('rgb', 'rgba');
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, p.radius * alpha, 0, Math.PI*2);
+      ctx.fill();
+    }
+  }
+
+  function drawUI() {
+    // 左上角生命和分数
+    ctx.fillStyle = 'rgba(255,255,255,0.9)';
+    ctx.font = 'bold 20px "Courier New", monospace';
+    ctx.fillText('❤️ ' + lives, 30, 60);
+    ctx.fillText('⭐ ' + score, 30, 90);
+    ctx.fillText('⏱️ ' + survivalTime + 's', 30, 120);
+
+    // 游戏结束画面
+    if (gameState === 'over') {
+      ctx.fillStyle = 'rgba(0,0,0,0.7)';
+      ctx.fillRect(0, 0, W, H);
+      ctx.fillStyle = 'white';
+      ctx.font = 'bold 40px "Courier New", monospace';
+      ctx.textAlign = 'center';
+      ctx.fillText('游戏结束', W/2, H/2 - 40);
+      ctx.font = '24px "Courier New", monospace';
+      ctx.fillText('得分: ' + score + '  时间: ' + survivalTime + 's', W/2, H/2 + 20);
+      ctx.fillText('轻触画面重新开始', W/2, H/2 + 70);
+      ctx.textAlign = 'left';
+    }
+  }
+
+  function drawGame() {
+    drawBackground();
+    drawRaindrops();
+    drawBullets();
+    drawParticles();
+    drawWhale();
+    drawUI();
+  }
+
+  // ---------- 游戏循环 ----------
+  function gameLoop() {
+    update();
+    drawGame();
+    requestAnimationFrame(gameLoop);
+  }
+
+  // ---------- 重新开始 ----------
+  function restartGame() {
+    gameState = 'playing';
+    lives = 5;
+    score = 0;
+    frame = 0;
+    survivalTime = 0;
+    bullets = [];
+    raindrops = [];
+    particles = [];
+    whale.x = W/2;
+    whale.y = H/2;
+    whale.targetX = whale.x;
+    whale.targetY = whale.y;
+    hintEl.textContent = '✦ 按住鲸鱼拖动 ✦ 躲避红色Bug ✦';
+    hintEl.style.opacity = '1';
+  }
+
+  canvas.addEventListener('click', function(e) {
+    if (gameState === 'over') {
+      restartGame();
+    }
+  });
+  canvas.addEventListener('touchstart', function(e) {
+    if (gameState === 'over') {
+      e.preventDefault();
+      restartGame();
+    }
+  }, {passive: false});
+
+  // 开始循环
+  gameLoop();
+})();
+</script>
+</body>
+</html>
